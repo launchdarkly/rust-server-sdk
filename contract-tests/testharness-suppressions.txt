@@ -6,3 +6,4 @@ streaming/validation/drop and reconnect if stream event has malformed JSON/put e
 streaming/validation/drop and reconnect if stream event has well-formed JSON not matching schema/delete event
 streaming/validation/drop and reconnect if stream event has well-formed JSON not matching schema/patch event
 streaming/validation/drop and reconnect if stream event has well-formed JSON not matching schema/put event
+evaluation/parameterized/operators - date - bad syntax/2017-12-06T07:00:01.0000000000Z
