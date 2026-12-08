@@ -7,6 +7,18 @@ inputs:
   token:
     description: "GH Token used for retrieving SDK test harness."
     required: true
+  harness:
+    description: "Which harness suites to run: 'all' (FDv1 then FDv2), 'v2' (FDv1 only) or 'v3' (FDv2 only)."
+    required: false
+    default: "all"
+  enable-long-running-tests:
+    description: "Whether to run harness tests that wait on real poll and retry timing. Only the nightly workflow enables them."
+    required: false
+    default: "false"
+  junit-dir:
+    description: "If set, the harness writes JUnit results to contract-tests-<version>.xml in this directory."
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -19,20 +31,44 @@ runs:
       shell: bash
       run: CARGO_FLAGS="${{ inputs.cargo-flags }}" make start-contract-test-service-bg
 
+    - name: Prepare harness parameters
+      id: params
+      shell: bash
+      env:
+        LONG_RUNNING: ${{ inputs.enable-long-running-tests }}
+        JUNIT_DIR: ${{ inputs.junit-dir }}
+      run: |
+        common=""
+        if [ "$LONG_RUNNING" = "true" ]; then
+          common="-enable-long-running-tests"
+        fi
+        v2="$common"
+        v3="$common"
+        if [ -n "$JUNIT_DIR" ]; then
+          mkdir -p "$JUNIT_DIR"
+          v2="$v2 -junit $JUNIT_DIR/contract-tests-v2.xml"
+          v3="$v3 -junit $JUNIT_DIR/contract-tests-v3.xml"
+        fi
+        echo "v2=$v2" >> "$GITHUB_OUTPUT"
+        echo "v3=$v3" >> "$GITHUB_OUTPUT"
+
     - name: Run FDv1 contract tests
+      if: inputs.harness != 'v3'
       uses: launchdarkly/gh-actions/actions/contract-tests@contract-tests/v1
       with:
         test_service_port: 8000
         token: ${{ inputs.token }}
-        extra_params: "-skip-from ./contract-tests/testharness-suppressions.txt"
+        extra_params: "-skip-from ./contract-tests/testharness-suppressions.txt ${{ steps.params.outputs.v2 }}"
         enable_persistence_tests: false
-        stop_service: false
+        # Leave the service up for the FDv2 run that follows.
+        stop_service: ${{ inputs.harness == 'v2' }}
 
     - name: Run FDv2 contract tests
+      if: inputs.harness != 'v2'
       uses: launchdarkly/gh-actions/actions/contract-tests@contract-tests/v1
       with:
         test_service_port: 8000
         token: ${{ inputs.token }}
         version: v3
-        extra_params: "-skip-from ./contract-tests/testharness-suppressions-fdv2.txt"
+        extra_params: "-skip-from ./contract-tests/testharness-suppressions-fdv2.txt ${{ steps.params.outputs.v3 }}"
         enable_persistence_tests: false

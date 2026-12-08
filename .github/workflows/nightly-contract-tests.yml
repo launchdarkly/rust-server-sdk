@@ -1,0 +1,76 @@
+name: Nightly contract tests
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contract-tests:
+    name: Contract tests (${{ matrix.harness }}, long-running)
+    runs-on: ubuntu-latest
+    # The long-running tests are almost entirely wall-clock waits, and the
+    # harness runs tests one at a time, so each harness version runs in its own
+    # job. Every SDK's nightly contract test workflow uses the same 180-minute
+    # limit on every job.
+    #
+    # Expected durations for this SDK: about 10 minutes for v2 (the
+    # repeated-poll and ETag tests, which wait out real 30-second poll
+    # intervals) and about 25 for v3 (the polling-interval and ETag tests, and
+    # three FDv2 fallback tests that each wait 5 minutes 15 seconds for the SDK
+    # to recover its primary synchronizer). The test service declares no
+    # retry-conformance or event-delivery-cooldown capability, so the harness
+    # skips the retry, event cooldown and FDv2 synchronizer parking tests.
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        harness: [v2, v3]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Get Rust version
+        id: rust-version
+        run: cat ./.github/variables/rust-versions.env >> $GITHUB_OUTPUT
+
+      - name: Setup rust tooling
+        env:
+          RUST_TARGET: ${{ steps.rust-version.outputs.target }}
+        run: rustup override set "$RUST_TARGET"
+
+      - uses: ./.github/actions/contract-tests
+        with:
+          cargo-flags: ""
+          token: ${{ secrets.GITHUB_TOKEN }}
+          harness: ${{ matrix.harness }}
+          enable-long-running-tests: "true"
+          junit-dir: junit
+
+      - name: Upload contract test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: contract-test-results-${{ matrix.harness }}
+          path: junit/
+          if-no-files-found: warn
+
+      - name: Upload contract test service log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: contract-test-service-log-${{ matrix.harness }}
+          path: /tmp/contract-test-service.log
+          if-no-files-found: warn
+
+  notify-failure:
+    needs: [contract-tests]
+    if: ${{ always() && needs.contract-tests.result != 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: launchdarkly/gh-actions/actions/notify-workflow-failure@notify-workflow-failure/v0.1.0
+        with:
+          token: ${{ secrets.SLACK_APP_TOKEN }}
+          channel: "#sdks-rust"
