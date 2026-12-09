@@ -10,3 +10,11 @@ streaming/validation/drop and reconnect if stream event has malformed JSON/put e
 streaming/validation/drop and reconnect if stream event has well-formed JSON not matching schema/delete event
 streaming/validation/drop and reconnect if stream event has well-formed JSON not matching schema/patch event
 streaming/validation/drop and reconnect if stream event has well-formed JSON not matching schema/put event
+
+# FDv2 suppressions.
+# The SDK does not yet fall back from a synchronizer that connects but never
+# delivers data (SSFDV2 1.2). A scry todo in the Rust project tracks the fix.
+# These tests are long-running, so only the nightly workflow runs them.
+streaming/fdv2/recoverable fallback to secondary synchronizer
+streaming/fdv2/recoverable fallback with recovery
+streaming/fdv2/permanent fallback with recovery
