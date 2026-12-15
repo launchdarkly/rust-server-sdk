@@ -297,7 +297,7 @@ All notable changes to the LaunchDarkly Rust server-side SDK will be documented 
 ## [1.0.0] - 2022-12-07
 The latest version of this SDK supports LaunchDarkly's new custom contexts feature. Contexts are an evolution of a previously-existing concept, "users." Contexts let you create targeting rules for feature flags based on a variety of different information, including attributes pertaining to users, organizations, devices, and more. You can even combine contexts to create "multi-contexts." 
 
-For detailed information about this version, please refer to the list below. For information on how to upgrade from the previous version, please read the [migration guide](https://docs.launchdarkly.com/sdk/server-side/rust/implementation-v1).
+For detailed information about this version, please refer to the list below. For information on how to upgrade from the previous version, please read the [migration guide](https://launchdarkly.com/docs/sdk/server-side/rust/implementation-v1?utm_source=github&utm_medium=sdk_changelog&utm_campaign=devrel&utm_term=rust_server_sdk&utm_content=rust_server_sdk_changelog).
 
 
 ### Added:

@@ -6,7 +6,7 @@ authors = ["LaunchDarkly"]
 edition = "2021"
 rust-version = "1.98.0"  # MSRV
 license = "Apache-2.0"
-homepage = "https://docs.launchdarkly.com/sdk/server-side/rust"
+homepage = "https://launchdarkly.com/docs/sdk/server-side/rust?utm_source=crates_io&utm_medium=sdk_readme&utm_campaign=devrel&utm_term=rust_server_sdk&utm_content=rust_server_sdk_crates_io"
 repository = "https://github.com/launchdarkly/rust-server-sdk"
 keywords = ["launchdarkly", "launchdarkly-sdk", "feature-flags", "feature-toggles"]
 exclude = [
