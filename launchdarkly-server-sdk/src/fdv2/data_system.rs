@@ -12,6 +12,10 @@ use crate::stores::store::{DataStore, InMemoryDataStore, TransactionalDataStore}
 use super::model::{ChangeSetKind, Selector};
 use super::source::{FDv2SourceEvent, FDv2SourceResult, Initializer, Synchronizer};
 
+/// How long a synchronizer may run without initializing the data system before the
+/// orchestrator falls back to the next one (SSFDV2 1.2).
+const INITIALIZATION_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Produces a fresh initializer each time the orchestrator starts a run.
 pub trait InitializerFactory: Send + Sync {
     /// Builds a new initializer instance.
@@ -299,7 +303,11 @@ async fn run(
         let name = active.name().to_string();
         let has_fallback = source_manager.available_count() > 1;
         let has_recovery = has_fallback && !source_manager.is_prime();
-        let mut fallback_at: Option<Instant> = None;
+        // A synchronizer that never initializes the data system, such as a stream that
+        // connects but sends nothing, emits no events, so this deadline is the only way off it.
+        let init_deadline =
+            (has_fallback && !initialized).then(|| Instant::now() + INITIALIZATION_TIMEOUT);
+        let mut fallback_at = init_deadline;
         let recovery_at = has_recovery.then(|| Instant::now() + recovery_timeout);
         let mut interrupted_logged = false;
 
@@ -339,8 +347,9 @@ async fn run(
                                     initialized = true;
                                 }
                             }
-                            // A successful response clears the countdown.
-                            fallback_at = None;
+                            // A successful response clears the interruption countdown. Until
+                            // the data system is initialized, the initialization deadline stands.
+                            fallback_at = if initialized { None } else { init_deadline };
                             interrupted_logged = false;
                         }
                         // Sustained interruption starts the fallback countdown.
@@ -1561,23 +1570,27 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn fallback_fires_after_sustained_interruption() {
-        // No initializers; the prime interrupts then idles.
+        // No initializers; the prime initializes the data system, interrupts, then idles.
         let store = Arc::new(RwLock::new(InMemoryDataStore::new()));
         let (init_complete, calls) = recording_init_complete();
         let initializer_factories: Vec<Arc<dyn InitializerFactory>> = vec![];
 
-        // Prime only ever interrupts; the fallback stands by with a basis.
+        // The prime's basis disarms the initialization deadline, so only the
+        // interruption countdown can move the run to the fallback.
         let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
         let source_manager = SourceManager::new(vec![
             sync_factory(
-                vec![interrupted()],
+                vec![
+                    changeset(ChangeSetKind::Full, "from-prime", Some("s".into())),
+                    interrupted(),
+                ],
                 no_selectors(),
                 /* idle */ None,
                 /* is_fdv1_fallback = */ false,
             ),
             sync_factory(
                 vec![changeset(
-                    ChangeSetKind::Full,
+                    ChangeSetKind::Partial,
                     "from-fallback",
                     Some("s".into()),
                 )],
@@ -1588,6 +1601,7 @@ mod tests {
         ]);
 
         // Paused time auto-advances past the fallback timeout while the prime idles.
+        let started = Instant::now();
         let handle = tokio::spawn(run(
             initializer_factories,
             source_manager,
@@ -1599,9 +1613,142 @@ mod tests {
         ));
         handle.await.unwrap();
 
-        // The run fell back to the second synchronizer and applied its basis.
+        // The run waited out the interruption countdown, then fell back.
+        assert!(started.elapsed() >= FALLBACK_TIMEOUT);
         assert_eq!(*calls.lock().unwrap(), vec![true]);
         assert!(store.read().flag("from-fallback").is_some());
+    }
+
+    /// Runs a silent prime (it never emits an event) ahead of a fallback that delivers
+    /// `fallback_result` and ends the run. Returns how long the run took, the
+    /// init_complete calls, and the store.
+    async fn run_with_silent_prime(
+        initializer_factories: Vec<Arc<dyn InitializerFactory>>,
+        prime_results: Vec<FDv2SourceResult>,
+        fallback_result: FDv2SourceResult,
+    ) -> (Duration, Vec<bool>, Arc<RwLock<InMemoryDataStore>>) {
+        let store = Arc::new(RwLock::new(InMemoryDataStore::new()));
+        let (init_complete, calls) = recording_init_complete();
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let source_manager = SourceManager::new(vec![
+            sync_factory(
+                prime_results,
+                no_selectors(),
+                /* idle */ None,
+                /* is_fdv1_fallback = */ false,
+            ),
+            sync_factory(
+                vec![fallback_result],
+                no_selectors(),
+                Some(shutdown_tx),
+                /* is_fdv1_fallback = */ false,
+            ),
+        ]);
+
+        // Bound the run so a missing fallback fails the test instead of hanging it.
+        let started = Instant::now();
+        tokio::time::timeout(
+            FALLBACK_TIMEOUT,
+            run(
+                initializer_factories,
+                source_manager,
+                store.clone(),
+                init_complete,
+                shutdown_rx,
+                FALLBACK_TIMEOUT,
+                RECOVERY_TIMEOUT,
+            ),
+        )
+        .await
+        .expect("the run never fell back from the silent prime");
+        let calls = calls.lock().unwrap().clone();
+        (started.elapsed(), calls, store)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_synchronizer_falls_back_after_initialization_timeout() {
+        // The prime connects but never delivers data, like a hanging stream.
+        let (elapsed, calls, store) = run_with_silent_prime(
+            vec![],
+            vec![],
+            changeset(ChangeSetKind::Full, "from-fallback", Some("s".into())),
+        )
+        .await;
+
+        // The run fell back once the initialization timeout elapsed.
+        assert_eq!(elapsed, INITIALIZATION_TIMEOUT);
+        assert_eq!(calls, vec![true]);
+        assert!(store.read().flag("from-fallback").is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn none_changeset_does_not_disarm_the_initialization_timeout() {
+        // The prime reports "up to date" without any data, then goes silent. That
+        // does not initialize the data system, so the deadline still applies.
+        let (elapsed, calls, store) = run_with_silent_prime(
+            vec![],
+            vec![FDv2SourceResult::ChangeSet(ChangeSet {
+                kind: ChangeSetKind::None,
+                changes: vec![],
+                selector: None,
+            })],
+            changeset(ChangeSetKind::Full, "from-fallback", Some("s".into())),
+        )
+        .await;
+
+        assert_eq!(elapsed, INITIALIZATION_TIMEOUT);
+        assert_eq!(calls, vec![true]);
+        assert!(store.read().flag("from-fallback").is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initialized_data_system_does_not_apply_the_initialization_timeout() {
+        // An initializer supplies the basis, so a silent prime is healthy as far as the
+        // orchestrator can tell. Nothing arms the fallback; the run stays on the prime
+        // until the test stops it.
+        let store = Arc::new(RwLock::new(InMemoryDataStore::new()));
+        let (init_complete, calls) = recording_init_complete();
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let source_manager = SourceManager::new(vec![
+            sync_factory(
+                vec![],
+                no_selectors(),
+                /* idle */ None,
+                /* is_fdv1_fallback = */ false,
+            ),
+            sync_factory(
+                vec![changeset(
+                    ChangeSetKind::Full,
+                    "from-fallback",
+                    Some("s".into()),
+                )],
+                no_selectors(),
+                /* idle */ None,
+                /* is_fdv1_fallback = */ false,
+            ),
+        ]);
+
+        let handle = tokio::spawn(run(
+            vec![init_factory(vec![changeset(
+                ChangeSetKind::Full,
+                "from-initializer",
+                Some("s".into()),
+            )])],
+            source_manager,
+            store.clone(),
+            init_complete,
+            shutdown_rx,
+            FALLBACK_TIMEOUT,
+            RECOVERY_TIMEOUT,
+        ));
+
+        tokio::time::sleep(FALLBACK_TIMEOUT * 2).await;
+        shutdown_tx.send(()).unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(*calls.lock().unwrap(), vec![true]);
+        assert!(store.read().flag("from-initializer").is_some());
+        assert!(store.read().flag("from-fallback").is_none());
     }
 
     #[tokio::test(start_paused = true)]
