@@ -2,6 +2,13 @@
 
 All notable changes to the LaunchDarkly Rust server-side SDK will be documented in this file. This project adheres to [Semantic Versioning](http://semver.org).
 
+## [3.4.2](https://github.com/launchdarkly/rust-server-sdk/compare/3.4.1...3.4.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* Don't engage the FDv1 fallback when no FDv2 synchronizer is configured ([#232](https://github.com/launchdarkly/rust-server-sdk/issues/232)) ([7aeb874](https://github.com/launchdarkly/rust-server-sdk/commit/7aeb87453230a8fa08a4c87f01d80f0eed6d2693))
+
 ## [3.4.1](https://github.com/launchdarkly/rust-server-sdk/compare/3.4.0...3.4.1) (2026-11-19)
 
 
