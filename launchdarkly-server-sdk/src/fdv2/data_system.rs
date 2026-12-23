@@ -97,6 +97,8 @@ struct SourceManager {
     synchronizer_index: Option<usize>,
     /// Index of the most recently returned factory, for blocking and prime checks.
     current_factory_index: Option<usize>,
+    /// Whether any FDv2 synchronizer is configured.
+    has_fdv2_synchronizer: bool,
 }
 
 impl SourceManager {
@@ -112,11 +114,13 @@ impl SourceManager {
                 }
             })
             .collect();
+        let has_fdv2_synchronizer = factories.iter().any(|f| !f.is_fdv1_fallback());
         Self {
             factories,
             states,
             synchronizer_index: None,
             current_factory_index: None,
+            has_fdv2_synchronizer,
         }
     }
 
@@ -253,7 +257,12 @@ async fn run(
             _ => debug!("{name} did not provide a basis"),
         }
         // An FDv1 fallback directive ends the initializer phase and activates the fallback.
+        // The fallback stays off when no FDv2 synchronizer is configured.
         if let Some(fallback_directive) = fdv1_fallback {
+            if !source_manager.has_fdv2_synchronizer {
+                warn!("Initializer requested FDv1 fallback, but no FDv2 synchronizer is configured; not falling back");
+                break;
+            }
             info!("FDv2 falling back to the FDv1 protocol");
             source_manager.switch_to_fdv1_fallback();
             fdv2_retry_at = Some(Instant::now() + fallback_directive.ttl);
@@ -486,14 +495,16 @@ mod tests {
     /// An initializer that reports an FDv1 fallback directive with the given TTL.
     struct FallbackInitializer {
         ttl: Duration,
+        result: Option<FDv2SourceResult>,
     }
 
     impl Initializer for FallbackInitializer {
         fn run(&mut self) -> BoxFuture<'_, FDv2SourceEvent> {
             let ttl = self.ttl;
+            let result = self.result.take().unwrap_or_else(interrupted);
             Box::pin(async move {
                 FDv2SourceEvent {
-                    result: interrupted(),
+                    result,
                     fdv1_fallback: Some(FDv1FallbackDirective { ttl }),
                 }
             })
@@ -504,13 +515,42 @@ mod tests {
         }
     }
 
+    /// Builds initializers that report the directive with `result`, or with an
+    /// interruption when `result` is `None`.
     struct FallbackInitializerFactory {
         ttl: Duration,
+        result: Mutex<Option<FDv2SourceResult>>,
     }
 
     impl InitializerFactory for FallbackInitializerFactory {
         fn create(&self) -> Box<dyn Initializer> {
-            Box::new(FallbackInitializer { ttl: self.ttl })
+            Box::new(FallbackInitializer {
+                ttl: self.ttl,
+                result: self.result.lock().unwrap().take(),
+            })
+        }
+    }
+
+    /// An FDv1 fallback factory that counts its builds. A built synchronizer
+    /// delivers no data and ends the run through `shutdown`.
+    struct CountingFdv1Factory {
+        builds: Arc<AtomicUsize>,
+        shutdown: broadcast::Sender<()>,
+    }
+
+    impl SynchronizerFactory for CountingFdv1Factory {
+        fn create(&self) -> Box<dyn Synchronizer> {
+            self.builds.fetch_add(1, Ordering::SeqCst);
+            Box::new(MockSynchronizer {
+                results: VecDeque::new(),
+                selectors_seen: no_selectors(),
+                shutdown: Some(self.shutdown.clone()),
+                fallback_directive: None,
+            })
+        }
+
+        fn is_fdv1_fallback(&self) -> bool {
+            true
         }
     }
 
@@ -1874,6 +1914,7 @@ mod tests {
         let initializer_factories: Vec<Arc<dyn InitializerFactory>> =
             vec![Arc::new(FallbackInitializerFactory {
                 ttl: Duration::from_secs(60),
+                result: Mutex::new(None),
             })];
 
         // The initializer's directive switches to the FDv1 fallback, which supplies
@@ -1912,5 +1953,69 @@ mod tests {
         // The initializer's directive switched straight to the FDv1 fallback.
         assert_eq!(*calls.lock().unwrap(), vec![true]);
         assert!(store.read().flag("from-fdv1").is_some());
+    }
+
+    /// Runs one directive-bearing initializer with only an FDv1 fallback configured.
+    /// Returns the init signals and the number of FDv1 builds.
+    async fn run_directive_initializer_without_fdv2_synchronizer(
+        store: Arc<RwLock<InMemoryDataStore>>,
+        result: Option<FDv2SourceResult>,
+    ) -> (Vec<bool>, usize) {
+        let (init_complete, calls) = recording_init_complete();
+        let initializer_factories: Vec<Arc<dyn InitializerFactory>> =
+            vec![Arc::new(FallbackInitializerFactory {
+                ttl: Duration::from_secs(60),
+                result: Mutex::new(result),
+            })];
+        let builds = Arc::new(AtomicUsize::new(0));
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let source_manager = SourceManager::new(vec![Arc::new(CountingFdv1Factory {
+            builds: builds.clone(),
+            shutdown: shutdown_tx,
+        }) as Arc<dyn SynchronizerFactory>]);
+
+        run(
+            initializer_factories,
+            source_manager,
+            store,
+            init_complete,
+            shutdown_rx,
+            FALLBACK_TIMEOUT,
+            RECOVERY_TIMEOUT,
+        )
+        .await;
+
+        let calls = calls.lock().unwrap().clone();
+        (calls, builds.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn initializer_payload_directive_without_fdv2_synchronizer_keeps_fdv1_off() {
+        let store = Arc::new(RwLock::new(InMemoryDataStore::new()));
+        let (calls, fdv1_builds) = run_directive_initializer_without_fdv2_synchronizer(
+            store.clone(),
+            Some(changeset(
+                ChangeSetKind::Full,
+                "from-initializer",
+                Some("s".into()),
+            )),
+        )
+        .await;
+
+        // The payload initializes the store and the run ends without FDv1.
+        assert_eq!(fdv1_builds, 0);
+        assert_eq!(calls, vec![true]);
+        assert!(store.read().flag("from-initializer").is_some());
+    }
+
+    #[tokio::test]
+    async fn initializer_error_directive_without_fdv2_synchronizer_keeps_fdv1_off() {
+        let store = Arc::new(RwLock::new(InMemoryDataStore::new()));
+        let (calls, fdv1_builds) =
+            run_directive_initializer_without_fdv2_synchronizer(store, None).await;
+
+        // No source has data, so initialization fails and FDv1 never starts.
+        assert_eq!(fdv1_builds, 0);
+        assert_eq!(calls, vec![false]);
     }
 }
