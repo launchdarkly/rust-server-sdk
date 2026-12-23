@@ -234,7 +234,13 @@ impl ClientEntity {
         let config = config_builder.build()?;
         let client = Client::build(config)?;
         client.start_with_default_executor();
-        client.wait_for_initialization(Duration::from_secs(5)).await;
+        // The harness default is 5 seconds; tests that wait out a synchronizer
+        // fallback ask for longer.
+        let start_wait = create_instance_params
+            .configuration
+            .start_wait_time_ms
+            .map_or(Duration::from_secs(5), Duration::from_millis);
+        client.wait_for_initialization(start_wait).await;
 
         Ok(Self {
             client: Arc::new(client),
